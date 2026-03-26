@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+旺财场外基金-申赎决策预案 7.3 (移动端排版优化版)
+优化特性：
+- 专属钉钉移动端适配：采用“折叠卡片式”Markdown排版，防拥挤、防折行。
+- 数据高亮：核心涨跌幅与评分使用代码块 (``) 和加粗 (** **) 进行视觉抽离。
+- 延续 V7.2 的全部高能自净、缓存防断流与节点自适应特性。
+"""
+
+import os
+import sys
+import logging
+import datetime
+import time
+import random
+import traceback
+import json
+import re
+import requests
+import hashlib
+import pickle
+from pathlib import Path
+import pandas as pd
+import akshare as ak
+import pytz
+import concurrent.futures
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+# ==================== 0. 全局技能预绑定与缓存自净 ====================
+MX_FIN_DATA = globals().get('mx_fin_data')
+MX_STOCK_PICK = globals().get('mx_stocks_screener')
+MX_FIN_SEARCH = globals().get('mx_finance_search')
+TAVILY_SEARCH = globals().get('tavily_search')
+
+CACHE_DIR = Path("/tmp/wangcai_cache")
+CACHE_DIR.mkdir(exist_ok=True)
+
+def clean_old_cache():
+    try:
+        now = time.time()
+        for f in CACHE_DIR.glob("*.pkl"):
+            if now - f.stat().st_mtime > 86400: f.unlink()
+    except: pass
+clean_old_cache()
+
+def load_cache(key, max_age=1800):
+    cache_file = CACHE_DIR / f"{hashlib.md5(key.encode()).hexdigest()}.pkl"
+    if cache_file.exists() and (time.time() - cache_file.stat().st_mtime < max_age):
+        try:
+            with open(cache_file, 'rb') as f: return pickle.load(f)
+        except: pass
+    return None
+
+def save_cache(key, data):
+    cache_file = CACHE_DIR / f"{hashlib.md5(key.encode()).hexdigest()}.pkl"
+    try:
+        with open(cache_file, 'wb') as f: pickle.dump(data, f)
+    except: pass
+
+# ==================== 1. 板块配置与权重 ====================
+MONITOR_SECTORS = {
+    "光伏设备": {"ak_em": "BK1031", "etf_proxy": "515790", "history_symbol": "931151"},
+    "电网设备": {"ak_em": "BK0453", "etf_proxy": "159611", "history_symbol": "931932"},
+    "人形机器人": {"ak_em": "BK1126", "etf_proxy": "562500", "history_symbol": "932271"},
+    "低空经济": {"ak_em": "BK1166", "etf_proxy": "562960", "history_symbol": "932258"},
+    "国防军工": {"ak_em": "BK1061", "etf_proxy": "512660", "history_symbol": "399959"},
+    "商业航天": {"ak_em": "BK1157", "etf_proxy": "512810", "history_symbol": "931755"},
+    "数字经济": {"ak_em": "BK1064", "etf_proxy": "159658", "history_symbol": "931582"},
+    "人工智能": {"ak_em": "BK0800", "etf_proxy": "159819", "history_symbol": "930713"},
+    "CPO/通信设备": {"ak_em": "BK1128", "etf_proxy": "515050", "history_symbol": "931160"},
+    "半导体/芯片": {"ak_em": "BK1036", "etf_proxy": "512480", "history_symbol": "980017"},
+    "存储芯片": {"ak_em": "BK1143", "etf_proxy": "159303", "history_symbol": "931865"},
+    "创新药/CXO": {"ak_em": "BK1057", "etf_proxy": "159992", "history_symbol": "931152"},
+    "新能源/锂电": {"ak_em": "BK1015", "etf_proxy": "159806", "history_symbol": "399417"},
+    "算力/AI算力": {"ak_em": "BK1134", "etf_proxy": "516630", "history_symbol": "931652"},
+    "稀有金属": {"ak_em": "BK1073", "etf_proxy": "159713", "history_symbol": "930594"}
+}
+
+WEIGHTS = {'trend': 0.30, 'momentum': 0.30, 'moneyflow': 0.30, 'sentiment': 0.10}
+
+DINGTALK_WEBHOOK = os.getenv('DINGTALK_WEBHOOK', '')
+
+# ==================== 2. 基础工具 ====================
+class BeijingFormatter(logging.Formatter):
+    def converter(self, timestamp):
+        return datetime.datetime.fromtimestamp(timestamp, pytz.timezone('Asia/Shanghai')).timetuple()
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+ch = logging.StreamHandler()
+ch.setFormatter(BeijingFormatter('%(asctime)s - %(levelname)s - %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
+logger.addHandler(ch)
+
+def get_beijing_time():
+    return datetime.datetime.now(pytz.timezone('Asia/Shanghai'))
+
+def send_dingtalk(title, text):
+    if not DINGTALK_WEBHOOK: return
+    try:
+        requests.post(DINGTALK_WEBHOOK, json={"msgtype": "markdown", "markdown": {"title": title, "text": text}}, timeout=10)
+    except: pass
+
+def safe_fetch(func, timeout=8, retries=1):
+    for attempt in range(retries + 1):
+        ex = ThreadPoolExecutor(max_workers=1)
+        future = ex.submit(func)
+        try:
+            res = future.result(timeout=timeout)
+            if res is not None: return res
+        except:
+            if attempt < retries: time.sleep(1)
+        finally:
+            ex.shutdown(wait=False)
+    return None
+
+def is_trading_day():
+    beijing_now = get_beijing_time()
+    today_str = beijing_now.strftime('%Y-%m-%d')
+    try:
+        cal = ak.tool_trade_date_hist_sina()
+        return today_str in [str(d)[:10] for d in cal['trade_date'].tolist()]
+    except:
+        return beijing_now.weekday() < 5
+
+# ==================== 3. 实时行情与防抖 ====================
+def get_global_board_data():
+    board_dict = {}
+    def fetch_em_ind(): return {row['板块代码']: float(row['涨跌幅']) for _, row in ak.stock_board_industry_name_em().iterrows()}
+    def fetch_em_con(): return {row['板块代码']: float(row['涨跌幅']) for _, row in ak.stock_board_concept_name_em().iterrows()}
+    def fetch_ths_con(): return {row['代码']: float(row['涨跌幅']) for _, row in ak.stock_board_concept_name_ths().iterrows()}
+    
+    executor = ThreadPoolExecutor(max_workers=3)
+    futures = [executor.submit(fetch_em_ind), executor.submit(fetch_em_con), executor.submit(fetch_ths_con)]
+    for future in as_completed(futures, timeout=12):
+        try: board_dict.update(future.result())
+        except: pass
+    executor.shutdown(wait=False)
+    return board_dict
+
+def get_sector_daily_quote(cfg, global_board_dict):
+    if callable(MX_FIN_DATA):
+        try:
+            res = MX_FIN_DATA(f"{cfg['ak_em']} 实时涨跌幅")
+            if isinstance(res, (int, float)): return res, "MX技能", None
+        except: pass
+
+    if cfg['ak_em'] in global_board_dict: return global_board_dict[cfg['ak_em']], "全局字典", None
+
+    def fetch_tencent(sym):
+        market = 'sz' if sym.startswith(('39', '00', '30', '15')) else 'sh'
+        res = requests.get(f"http://qt.gtimg.cn/q={market}{sym}", timeout=4)
+        if res.status_code == 200 and 'v_' in res.text:
+            parts = res.text.split('~')
+            if len(parts) > 32 and parts[3] != '':
+                try:
+                    pct = float(parts[32])
+                    if -21 <= pct <= 21: return pct
+                except: pass
+        return None
+
+    tc = safe_fetch(lambda: fetch_tencent(cfg['history_symbol']), timeout=5)
+    if tc is not None: return tc, "腾讯财经", None
+
+    etf = safe_fetch(lambda: fetch_tencent(cfg['etf_proxy']), timeout=5)
+    if etf is not None: return etf, "ETF代理", cfg['etf_proxy']
+
+    return None, "数据暂缺", None
+
+# ==================== 4. 历史指标隔离 ====================
+def fetch_single_history_stat(symbol, etf_proxy):
+    market = 'sz' if symbol.startswith(('39', '00', '30')) else 'sh'
+    df = pd.DataFrame()
+    try: df = ak.stock_zh_index_daily(symbol=f"{market}{symbol}")
+    except: pass
+
+    if df.empty or len(df) < 15:
+        try:
+            df = ak.fund_etf_hist_em(symbol=etf_proxy, period="daily", start_date="20230101")
+            df.rename(columns={'日期': 'date', '收盘': 'close', '最高': 'high', '最低': 'low'}, inplace=True)
+            df['date'] = pd.to_datetime(df['date'])
+        except: return None
+
+    if df.empty or len(df) < 15: return None
+    
+    if 'high' not in df.columns: df['high'] = df['close']
+    if 'low' not in df.columns: df['low'] = df['close']
+
+    df = df.sort_values('date').tail(80)
+    for col in ['close', 'high', 'low']:
+        if col in df.columns: df[col] = df[col].astype(float)
+    
+    close_price = df['close'].iloc[-1]
+    sum5d = (close_price / df['close'].iloc[-5] - 1) * 100 if len(df) >= 5 else None
+
+    delta = df['close'].diff()
+    gain = delta.where(delta > 0, 0).rolling(14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
+    rsi = 100 - (100 / (1 + gain / loss.replace(0, 1e-10))).iloc[-1]
+
+    ma20 = df['close'].rolling(20).mean().iloc[-1] if len(df) >= 20 else None
+    ma60 = df['close'].rolling(60).mean().iloc[-1] if len(df) >= 60 else None
+    
+    high20 = df['high'].rolling(20).max().iloc[-1] if len(df) >= 20 else None
+    low20 = df['low'].rolling(20).min().iloc[-1] if len(df) >= 20 else None
+    
+    price_pos = None
+    if high20 and low20:
+        if (high20 - low20) / low20 < 0.005: price_pos = 50 
+        else: price_pos = (close_price - low20) / (high20 - low20) * 100
+
+    macd_hist, macd_trend = None, None
+    if len(df) >= 26:
+        exp1 = df['close'].ewm(span=12, adjust=False).mean()
+        exp2 = df['close'].ewm(span=26, adjust=False).mean()
+        macd_line = exp1 - exp2
+        signal_line = macd_line.ewm(span=9, adjust=False).mean()
+        macd_hist = (macd_line - signal_line) * 2
+        macd_trend = "金叉" if macd_line.iloc[-1] > signal_line.iloc[-1] and macd_line.iloc[-2] <= signal_line.iloc[-2] else ("死叉" if macd_line.iloc[-1] < signal_line.iloc[-1] and macd_line.iloc[-2] >= signal_line.iloc[-2] else "平稳")
+
+    return {"sum5d": sum5d, "rsi": rsi, "close": close_price, "ma20": ma20, "ma60": ma60, "price_position": price_pos, "macd_hist": macd_hist.iloc[-1] if macd_hist is not None else None, "macd_trend": macd_trend}
+
+def get_all_history_stats():
+    cache_key = f"history_stats_{get_beijing_time().strftime('%Y-%m-%d')}"
+    cached_data = load_cache(cache_key, max_age=1800)
+    if cached_data: return cached_data
+
+    results = {}
+    executor = ThreadPoolExecutor(max_workers=5)
+    futures = {executor.submit(fetch_single_history_stat, cfg['history_symbol'], cfg['etf_proxy']): name for name, cfg in MONITOR_SECTORS.items()}
+    for future in as_completed(futures, timeout=20):
+        try: results[futures[future]] = future.result()
+        except: results[futures[future]] = None
+    executor.shutdown(wait=False)
+    
+    save_cache(cache_key, results)
+    return results
+
+# ==================== 5. 资金与舆情 ====================
+def get_moneyflow_all():
+    if callable(MX_STOCK_PICK):
+        try:
+            res = MX_STOCK_PICK("各板块今日主力资金净流入")
+            if isinstance(res, dict): return res
+        except: pass
+
+    try:
+        df = ak.stock_sector_fund_flow_rank(indicator="今日")
+        if df is None or df.empty: return {}
+        result = {}
+        for name in MONITOR_SECTORS.keys():
+            search_key = name.split('/')[0].replace("设备", "")
+            matched = df[df['板块名称'].str.contains(search_key, na=False)]
+            if not matched.empty:
+                flow = matched.iloc[0]['主力净流入-净额']
+                result[name] = 80 if flow > 0 else (20 if flow < -1e8 else 50)
+            else: result[name] = None
+        return result
+    except: return {}
+
+def fetch_sentiment(sector_name):
+    if callable(MX_FIN_SEARCH):
+        try:
+            res = MX_FIN_SEARCH(f"{sector_name} 板块今日突发新闻 情绪打分")
+            if isinstance(res, str):
+                match = re.search(r'\{.*?\}', res, re.DOTALL)
+                if match: res = json.loads(match.group(0))
+            if isinstance(res, dict) and 'score' in res: 
+                return int(res['score']), res.get('reason', '')
+        except: pass
+    
+    if callable(TAVILY_SEARCH):
+        try:
+            res = TAVILY_SEARCH(f"{sector_name} 板块 今日重大新闻")
+            if "利好" in res or "突破" in res: return 10, "检出利好"
+            elif "利空" in res or "暴跌" in res: return -10, "检出利空"
+        except: pass
+    return 0, "暂无"
+
+def get_all_sentiments():
+    results = {}
+    executor = ThreadPoolExecutor(max_workers=2)
+    futures = {executor.submit(fetch_sentiment, name): name for name in MONITOR_SECTORS.keys()}
+    for future in as_completed(futures, timeout=30): 
+        try: results[futures[future]] = future.result()
+        except: results[futures[future]] = (0, "阻断")
+    executor.shutdown(wait=False)
+    return results
+
+# ==================== 6. 权重决策 ====================
+def decide_action(daily, stats, moneyflow, sentiment):
+    if stats is None or daily is None or stats.get('rsi') is None or stats.get('sum5d') is None:
+        return "数据不足", None, "底层指标阻断"
+
+    if stats['rsi'] > 80 or stats['sum5d'] > 15: return "持有", None, f"⚠️严重过热(RSI {stats['rsi']:.0f})"
+    if stats['rsi'] < 20 or stats['sum5d'] < -12: return "持有", None, f"🛡️冰点超跌"
+
+    t_weight, e_score, m_tags, r_list = 0.0, 0.0, [], []
+
+    if stats.get('ma20') is not None and stats.get('ma60') is not None:
+        t_weight += WEIGHTS['trend']
+        s = 0
+        if stats['close'] > stats['ma20']: s += 50
+        if stats['ma20'] > stats['ma60']: s += 50
+        e_score += s * WEIGHTS['trend']
+        if s > 0: r_list.append("多头")
+    elif stats.get('price_position') is not None:
+        t_weight += WEIGHTS['trend']
+        e_score += stats['price_position'] * WEIGHTS['trend']
+        if stats['price_position'] > 70: r_list.append("通道强")
+        elif stats['price_position'] < 30: r_list.append("通道弱")
+        m_tags.append("用通道替均线")
+    else: m_tags.append("无趋势")
+
+    if stats.get('macd_trend'):
+        t_weight += WEIGHTS['momentum']
+        s = 50
+        if stats['macd_trend'] == "金叉": s += 25; r_list.append("MACD金")
+        elif stats.get('macd_hist') and stats['macd_hist'] > 0: s += 10
+        if stats['rsi'] < 30: s += 25; r_list.append("RSI底")
+        elif stats['rsi'] > 75: s -= 25
+        s = min(max(s, 0), 100)
+        e_score += s * WEIGHTS['momentum']
+    else: m_tags.append("无动能")
+
+    if moneyflow is not None:
+        t_weight += WEIGHTS['moneyflow']
+        e_score += moneyflow * WEIGHTS['moneyflow']
+    else: m_tags.append("无资金")
+
+    s_raw, s_reason = sentiment
+    if s_raw != 0:
+        t_weight += WEIGHTS['sentiment']
+        s_mapped = 50 + (s_raw / 15.0) * 50
+        e_score += s_mapped * WEIGHTS['sentiment']
+        r_list.append(f"舆情({s_raw:+d})")
+
+    if t_weight == 0: return "数据不足", None, "维崩"
+    final_score = (e_score / t_weight)
+
+    r_str = ",".join(r_list) if r_list else "震荡"
+    m_str = f" [缺:{','.join(m_tags)}]" if m_tags else ""
+
+    if final_score >= 75: return "加仓", final_score, f"{r_str}{m_str}"
+    if final_score <= 35: return "减仓", final_score, f"破位{m_str}"
+    return "持有", final_score, f"观望{m_str}"
+
+# ==================== 7. 主控运行 (移动端 Markdown 适配) ====================
+def run_script():
+    logger.info("===== 旺财 7.3 启动 (移动端视觉版) =====")
+    
+    MAX_RUNTIME = 50
+    start_time = time.time()
+    
+    pool = ThreadPoolExecutor(max_workers=4)
+    g_dict, stat_map, mf_map, s_map = {}, {}, {}, {}
+    
+    try:
+        f_board = pool.submit(get_global_board_data)
+        f_stats = pool.submit(get_all_history_stats)
+        f_mf = pool.submit(get_moneyflow_all)
+        f_sent = pool.submit(get_all_sentiments) 
+        
+        g_dict = f_board.result(timeout=15)
+        stat_map = f_stats.result(timeout=20)
+        mf_map = f_mf.result(timeout=10)
+        s_map = f_sent.result(timeout=10)
+        
+    except concurrent.futures.TimeoutError:
+        pass
+    except Exception as e:
+        logger.error(f"核心异常: {e}")
+    finally:
+        pool.shutdown(wait=False)
+        
+    results, src_cnt, miss_stats, miss_mf = [], {}, 0, 0
+    total_sec = len(MONITOR_SECTORS)
+
+    for name, cfg in MONITOR_SECTORS.items():
+        daily, src, code = get_sector_daily_quote(cfg, g_dict)
+        if src: src_cnt[src] = src_cnt.get(src, 0) + 1
+        
+        stats = stat_map.get(name)
+        mf = mf_map.get(name)
+        
+        if stats is None: miss_stats += 1
+        if mf is None: miss_mf += 1
+        
+        act, score, rsn = decide_action(daily, stats, mf, s_map.get(name, (0, "暂无")))
+        results.append({'name': name, 'd': daily, 'a': act, 's': score, 'r': rsn})
+
+    buys = [r for r in results if r['a'] == "加仓"]
+    sells = [r for r in results if r['a'] == "减仓"]
+    holds = [r for r in results if r['a'] == "持有"]
+    miss = [r for r in results if r['a'] == "数据不足"]
+
+    # ======= 构建移动端卡片排版 =======
+    lines = [
+        "### 💵 旺财决策引擎 V7.3",
+        "---",
+        "#### 🟢 建议加仓 (右侧买点)"
+    ]
+    
+    if buys:
+        for r in sorted(buys, key=lambda x: x['s'] or 0, reverse=True):
+            lines.append(f"- **{r['name']}**\n  > 涨跌: `{r['d']:+.2f}%` | 评分: **{r['s']:.0f}**\n  > 逻辑: {r['r']}")
+    else: lines.append("> *今日空仓静默，无建仓信号*")
+
+    lines.append("\n#### 🔴 建议减仓 (走弱破位)")
+    if sells:
+        for r in sorted(sells, key=lambda x: x['s'] or 0):
+            lines.append(f"- **{r['name']}**\n  > 涨跌: `{r['d']:+.2f}%` | 评分: **{r['s']:.0f}**\n  > 逻辑: {r['r']}")
+    else: lines.append("> *盘面坚挺，无高危破位标的*")
+
+    lines.append("\n#### ⚖️ 防守观测 (维持底仓)")
+    if holds:
+        for r in sorted(holds, key=lambda x: abs(x['d']) if x['d'] is not None else 0, reverse=True)[:5]:
+            d_str = f"{r['d']:+.2f}%" if r['d'] is not None else "暂缺"
+            lines.append(f"- **{r['name']}** (`{d_str}`) : {r['r']}")
+    else: lines.append("> *无相关标的*")
+
+    if miss:
+        lines.append("\n#### ⚠️ 信号阻断 (需警惕)")
+        lines.append(f"> {', '.join(r['name'] for r in miss)}")
+
+    elapsed = time.time() - start_time
+    time_warn = "⚠️超时降级" if elapsed > MAX_RUNTIME else "✅正常"
+    
+    lines.append("\n---")
+    lines.append("#### 📊 底层健康诊断")
+    lines.append(f"- **实时流**: { ' | '.join(f'{k}:{v}' for k,v in src_cnt.items()) }")
+    lines.append(f"- **形态库**: 成功 `{total_sec - miss_stats}/{total_sec}`")
+    lines.append(f"- **资金池**: 成功 `{total_sec - miss_mf}/{total_sec}`")
+    lines.append(f"- **引擎耗时**: `{elapsed:.1f}s` [{time_warn}]")
+    lines.append(f"\n###### 📅 {get_beijing_time().strftime('%Y-%m-%d %H:%M:%S')}")
+
+    send_dingtalk("旺财决策系统 V7.3", "\n".join(lines))
+
+if __name__ == "__main__":
+    try:
+        if not is_trading_day(): sys.exit(0)
+        run_script()
+    except Exception as e:
+        error_info = traceback.format_exc()
+        send_dingtalk("⚠️ 旺财内核崩溃", f"**调用栈溯源**:\n```text\n{error_info}\n```")
+        sys.exit(1)
